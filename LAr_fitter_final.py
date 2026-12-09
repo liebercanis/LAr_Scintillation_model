@@ -964,6 +964,97 @@ def plot_fit_results(fitter, init_par_dict, best_par_dict, ppmx_list, out_dir='B
     print(f"  Saved {summary_path}")
 
 
+def save_fit_distributions_root(
+    fitter,
+    best_par_dict,
+    out_dir='BTB_fit_plots',
+    source_npz_path='./georgia/layer_timing_histograms_summary_ppm_trgevtsAC_7500bins_fillfactor.npz'
+):
+    """Write source and fitted waveforms as ROOT histograms, with fit curves as graphs."""
+    import uproot
+
+    os.makedirs(out_dir, exist_ok=True)
+    root_path = os.path.join(out_dir, 'fit_distributions.root')
+    with uproot.recreate(root_path) as root_file:
+        time_centers = np.asarray(fitter.t_data, dtype=float)
+        if time_centers.ndim != 1 or len(time_centers) < 2:
+            raise ValueError("fitter.t_data must contain at least two bin centers")
+        time_edges = np.empty(len(time_centers) + 1, dtype=float)
+        time_edges[1:-1] = 0.5 * (time_centers[:-1] + time_centers[1:])
+        time_edges[0] = time_centers[0] - 0.5 * (time_centers[1] - time_centers[0])
+        time_edges[-1] = time_centers[-1] + 0.5 * (time_centers[-1] - time_centers[-2])
+
+        for distance, ppm, detector in sorted(fitter.data):
+            key = (distance, ppm, detector)
+            channel = f"{detector}_{int(round(distance))}cm"
+            ppm_tag = f"ppm_{ppm:g}".replace('.', 'p')
+
+            data = np.asarray(fitter.data[key], dtype=float)
+            if data.shape != time_centers.shape:
+                raise ValueError(
+                    f"Waveform {key} has {data.size} bins; expected {time_centers.size}"
+                )
+
+            fit_values = np.asarray(
+                fitter.simulate_waveform(distance, float(ppm), detector, best_par_dict),
+                dtype=float
+            )
+            if fit_values.shape != time_centers.shape:
+                raise ValueError(
+                    f"Fit curve {key} has {fit_values.size} points; "
+                    f"expected {time_centers.size}"
+                )
+            object_path = f'{channel}/{ppm_tag}'
+            root_file[f'{object_path}/data'] = (data, time_edges)
+            root_file[f'{object_path}/fit'] = uproot.as_TGraph(
+                {'x': time_centers, 'y': fit_values},
+                title=f'{channel}, {ppm:g} ppm fit',
+                xAxisLabel='Time (ns)',
+                yAxisLabel='PDEs / bin'
+            )
+
+        with np.load(source_npz_path, allow_pickle=True) as source_npz:
+            for concentration_key in source_npz.files:
+                item = source_npz[concentration_key].item()
+                if not isinstance(item, dict):
+                    continue
+                if 'bin_centers' not in item:
+                    raise ValueError(
+                        f"Source waveform {concentration_key} is missing bin_centers"
+                    )
+
+                source_centers = 2.0 * np.asarray(item['bin_centers'], dtype=float)
+                if source_centers.ndim != 1 or len(source_centers) < 2:
+                    raise ValueError(
+                        f"Source waveform {concentration_key} has invalid bin_centers"
+                    )
+                source_edges = np.empty(len(source_centers) + 1, dtype=float)
+                source_edges[1:-1] = 0.5 * (source_centers[:-1] + source_centers[1:])
+                source_edges[0] = source_centers[0] - 0.5 * (
+                    source_centers[1] - source_centers[0]
+                )
+                source_edges[-1] = source_centers[-1] + 0.5 * (
+                    source_centers[-1] - source_centers[-2]
+                )
+
+                ppm_tag = f"ppm_{concentration_key}".replace('.', 'p')
+                for layer_name, waveform in item.items():
+                    if layer_name == 'bin_centers':
+                        continue
+                    values = np.asarray(waveform, dtype=float)
+                    if values.shape != source_centers.shape:
+                        raise ValueError(
+                            f"Source waveform {concentration_key}/{layer_name} has "
+                            f"{values.size} bins; expected {source_centers.size}"
+                        )
+                    root_file[
+                        f'source_waveforms/{ppm_tag}/layer_{layer_name}'
+                    ] = (values, source_edges)
+
+    print(f"  Saved {root_path}")
+    return root_path
+
+
 def plot_incident_photons_by_band(fitter, best_par_dict, ppmx_list, out_dir='BTB_fit_plots'):
     """
     Calculates and plots the integrated number of INCIDENT PHOTONS (no SiPM PDE)
@@ -1269,6 +1360,10 @@ def run_staged_minuit_fit(
             'valid': bool(m.valid)
         }, f, indent=2)
     print(f"\nSaved parameter dictionary to {json_out}")
+
+    save_fit_distributions_root(
+        fitter, best_par_dict, out_dir=out_dir, source_npz_path=npz_path
+    )
 
     print("\n4. Generating Data vs. Model comparison plots...")
     plot_fit_results(fitter, init_par_dict, best_par_dict, ppmx_list, out_dir=out_dir)
