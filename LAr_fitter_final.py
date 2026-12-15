@@ -2,12 +2,11 @@
 Global Hierarchical Minuit2 Fitter for Liquid Argon + Xenon Scintillation Kinetics
 ==================================================================================
 Models coupled excimer states [S, T, MS, MT, X] and Debye-Smoluchowski columnar
-electron-ion recombination across 5 detector channels:
+electron-ion recombination across 4 detector channels:
   - 'top'    (d = 10 cm, Bare Hamamatsu S13370-6075CN VUV4 SiPM)
   - 'middle' (d = 20 cm, Bare Hamamatsu S13370-6075CN VUV4 SiPM)
   - 'bottom' (d = 30 cm, Bare Hamamatsu S13370-6075CN VUV4 SiPM)
   - '8'      (d = 10 cm, Suprasil Quartz-Filtered SiPM, lambda > 155 nm)
-  - '0'      (d = 30 cm, Polycarbonate-Filtered SiPM, lambda > 400 nm)
 
 Final Model Refinements:
   1. Separates the 10 cm behavior of 149 nm VUV (G_abs_vuv, detected by Top 10 cm Bare
@@ -375,6 +374,23 @@ def precompute_optics(distances, ppmx_list):
     return optics
 
 
+# Directories in collect.npz whose stored concentration label is wrong.
+DIR_PPM_CORRECTIONS = {
+    'ppm_1E+00_file11': 15.0,  # 05_26_2026 run, mislabelled as 1 ppm
+}
+
+
+def collect_rows_by_ppm(npz):
+    """Map concentration (ppm) to its row in the collect.npz arrays."""
+    rows = {}
+    for row, (name, ppm) in enumerate(zip(npz['dirs'], npz['ppm'])):
+        ppm = DIR_PPM_CORRECTIONS.get(str(name), float(ppm))
+        if ppm in rows:
+            raise ValueError(f"Directory '{name}' duplicates concentration {ppm:g} ppm")
+        rows[ppm] = row
+    return rows
+
+
 def load_npz_waveforms(npz_path, ppmx_list=None):
     npz = np.load(npz_path, allow_pickle=True)
     if ppmx_list is None:
@@ -385,18 +401,32 @@ def load_npz_waveforms(npz_path, ppmx_list=None):
         'middle': (20.0, 'bare'),
         'bottom': (30.0, 'bare'),
         '8':      (10.0, 'quartz'),
-        '0':      (30.0, 'poly'),
     }
 
     data_waveforms = {}
     noise_floors = {}
 
-    rd_ref = npz['0.0001'].item()
-    t_data = 2.0 * np.asarray(rd_ref['bin_centers'], dtype=float)
+    # collect.npz layout: 'dirs' holds names such as 'ppm_1E-04', and each
+    # channel is a (n_dirs, n_bins) array with one row per directory.
+    # levelCurve4 (PMT) and levelCurve5 are not used in the fit.
+    channel_map = {
+        'top':    'layer_top',
+        'middle': 'layer_middle',
+        'bottom': 'layer_bottom',
+        '8':      'levelCurve6',  # quartz
+    }
+    row_by_ppm = collect_rows_by_ppm(npz)
+
+    t_data = np.asarray(npz['bin_centers'], dtype=float)  # already in ns
     late_mask = t_data >= 8500.0
+    channels = {layer: npz[name] for layer, name in channel_map.items()}
 
     for p in ppmx_list:
-        rd = npz[str(p)].item()
+        row = row_by_ppm.get(float(p))
+        if row is None:
+            print(f"  WARNING: no directory for {p:g} ppm in {npz_path}; skipping")
+            continue
+        rd = {layer: curves[row] for layer, curves in channels.items()}
         for layer, (d, ftype) in layer_map.items():
             if layer in rd:
                 y = np.asarray(rd[layer], dtype=float)
@@ -880,7 +910,6 @@ def plot_fit_results(fitter, init_par_dict, best_par_dict, ppmx_list, out_dir='B
         (20.0, 'bare',   'middle_20cm_bare',   'Middle Layer (20 cm, Bare SiPM)'),
         (30.0, 'bare',   'bottom_30cm_bare',   'Bottom Layer (30 cm, Bare SiPM)'),
         (10.0, 'quartz', 'layer8_10cm_quartz', 'Channel 8 (10 cm, Quartz-Filtered SiPM)'),
-        (30.0, 'poly',   'layer0_30cm_poly',   'Channel 0 (30 cm, Polycarbonate-Filtered SiPM)'),
     ]
 
     ymax = 1e-2
@@ -935,20 +964,20 @@ def plot_fit_results(fitter, init_par_dict, best_par_dict, ppmx_list, out_dir='B
         (20.0, 'bare'):   ('tab:orange', 's', 'Middle (20 cm, Bare)'),
         (30.0, 'bare'):   ('tab:green',  '^', 'Bottom (30 cm, Bare)'),
         (10.0, 'quartz'): ('tab:red',    'D', 'Ch 8 (10 cm, Quartz)'),
-        (30.0, 'poly'):   ('tab:purple', 'v', 'Ch 0 (30 cm, Polycarb)'),
     }
 
     for (d, ftype), (col, mk, lbl) in color_map.items():
-        dat_sums, mod_sums = [], []
+        dat_ppm, dat_sums, mod_sums = [], [], []
         sum_mask = fitter.fit_mask_poly if ftype == 'poly' else fitter.fit_mask_vuv
         for p in ppmx_list:
             key = (d, float(p), ftype)
-            y_dat = fitter.data[key][sum_mask]
+            if key in fitter.data:
+                dat_ppm.append(p)
+                dat_sums.append(np.sum(fitter.data[key][sum_mask]))
             y_best = fitter.simulate_waveform(d, float(p), ftype, best_par_dict)[sum_mask]
-            dat_sums.append(np.sum(y_dat))
             mod_sums.append(np.sum(y_best))
 
-        ax.plot(ppmx_list, dat_sums, marker=mk, ls='none', color=col, ms=7, alpha=0.75, label=f"{lbl} Data")
+        ax.plot(dat_ppm, dat_sums, marker=mk, ls='none', color=col, ms=7, alpha=0.75, label=f"{lbl} Data")
         ax.plot(ppmx_list, mod_sums, ls='-', lw=2.0, color=col, label=f"{lbl} Fit")
 
     ax.set_xscale('log')
@@ -968,7 +997,7 @@ def save_fit_distributions_root(
     fitter,
     best_par_dict,
     out_dir='BTB_fit_plots',
-    source_npz_path='./georgia/layer_timing_histograms_summary_ppm_trgevtsAC_7500bins_fillfactor.npz'
+    source_npz_path='./georgia/inputData.npz'
 ):
     """Write source and fitted waveforms as ROOT histograms, with fit curves as graphs."""
     import uproot
@@ -1014,42 +1043,17 @@ def save_fit_distributions_root(
             )
 
         with np.load(source_npz_path, allow_pickle=True) as source_npz:
-            for concentration_key in source_npz.files:
-                item = source_npz[concentration_key].item()
-                if not isinstance(item, dict):
-                    continue
-                if 'bin_centers' not in item:
-                    raise ValueError(
-                        f"Source waveform {concentration_key} is missing bin_centers"
+            source_edges = np.asarray(source_npz['bin_edges'], dtype=float)
+            channels = {
+                name: source_npz[name] for name in source_npz.files
+                if name.startswith(('layer_', 'levelCurve')) and not name.endswith('_err')
+            }
+            for ppm, row in collect_rows_by_ppm(source_npz).items():
+                ppm_tag = f"ppm_{ppm}".replace('.', 'p')
+                for name, curves in channels.items():
+                    root_file[f'source_waveforms/{ppm_tag}/{name}'] = (
+                        np.asarray(curves[row], dtype=float), source_edges
                     )
-
-                source_centers = 2.0 * np.asarray(item['bin_centers'], dtype=float)
-                if source_centers.ndim != 1 or len(source_centers) < 2:
-                    raise ValueError(
-                        f"Source waveform {concentration_key} has invalid bin_centers"
-                    )
-                source_edges = np.empty(len(source_centers) + 1, dtype=float)
-                source_edges[1:-1] = 0.5 * (source_centers[:-1] + source_centers[1:])
-                source_edges[0] = source_centers[0] - 0.5 * (
-                    source_centers[1] - source_centers[0]
-                )
-                source_edges[-1] = source_centers[-1] + 0.5 * (
-                    source_centers[-1] - source_centers[-2]
-                )
-
-                ppm_tag = f"ppm_{concentration_key}".replace('.', 'p')
-                for layer_name, waveform in item.items():
-                    if layer_name == 'bin_centers':
-                        continue
-                    values = np.asarray(waveform, dtype=float)
-                    if values.shape != source_centers.shape:
-                        raise ValueError(
-                            f"Source waveform {concentration_key}/{layer_name} has "
-                            f"{values.size} bins; expected {source_centers.size}"
-                        )
-                    root_file[
-                        f'source_waveforms/{ppm_tag}/layer_{layer_name}'
-                    ] = (values, source_edges)
 
     print(f"  Saved {root_path}")
     return root_path
@@ -1162,9 +1166,9 @@ def plot_pmt_32cm_predictions(fitter, best_par_dict, ppmx_list,
 
 def plot_nsf_proposal_grid(fitter, best_par_dict, out_dir='BTB_fit_plots'):
     """
-    Generates a single-page (US Letter portrait) 5-row x 3-column figure for an NSF proposal:
-      - Rows (5): Top (10 cm Bare), Middle (20 cm Bare), Bottom (30 cm Bare),
-                  Quartz (10 cm), and Polycarbonate (30 cm).
+    Generates a single-page (US Letter portrait) 4-row x 3-column figure for an NSF proposal:
+      - Rows (4): Top (10 cm Bare), Middle (20 cm Bare), Bottom (30 cm Bare),
+                  and Quartz (10 cm).
       - Columns (3): Undoped (0.0001 ppm), 1 ppm Xe, and 20 ppm Xe.
     """
     os.makedirs(out_dir, exist_ok=True)
@@ -1176,7 +1180,6 @@ def plot_nsf_proposal_grid(fitter, best_par_dict, out_dir='BTB_fit_plots'):
         (20.0, 'bare',   'Middle Layer\n(20 cm, Bare)'),
         (30.0, 'bare',   'Bottom Layer\n(30 cm, Bare)'),
         (10.0, 'quartz', 'Quartz\n(10 cm)'),
-        (30.0, 'poly',   'Polycarbonate\n(30 cm)'),
     ]
 
     col_configs = [
@@ -1186,7 +1189,7 @@ def plot_nsf_proposal_grid(fitter, best_par_dict, out_dir='BTB_fit_plots'):
     ]
 
     fig, axes = plt.subplots(
-        nrows=5, ncols=3,
+        nrows=len(row_configs), ncols=len(col_configs),
         figsize=(8.5, 10.5),
         sharex=True,
         sharey='row',
@@ -1253,8 +1256,8 @@ def plot_nsf_proposal_grid(fitter, best_par_dict, out_dir='BTB_fit_plots'):
 
     fig.subplots_adjust(left=0.12, right=0.92, top=0.94, bottom=0.06)
 
-    pdf_path = os.path.join(out_dir, "nsf_proposal_5x3_waveforms.pdf")
-    png_path = os.path.join(out_dir, "nsf_proposal_5x3_waveforms.png")
+    pdf_path = os.path.join(out_dir, "nsf_proposal_4x3_waveforms.pdf")
+    png_path = os.path.join(out_dir, "nsf_proposal_4x3_waveforms.png")
     fig.savefig(pdf_path, dpi=300)
     fig.savefig(png_path, dpi=300)
     plt.close(fig)
@@ -1265,7 +1268,7 @@ def plot_nsf_proposal_grid(fitter, best_par_dict, out_dir='BTB_fit_plots'):
 # 7. Run the 4-Stage Hierarchical Fit & Save Outputs
 # =========================================================
 def run_staged_minuit_fit(
-    npz_path='./georgia/layer_timing_histograms_summary_ppm_trgevtsAC_7500bins_fillfactor.npz',
+    npz_path='./georgia/inputData.npz',
     out_dir='BTB_fit_plots'
 ):
     distances = [10.0, 20.0, 30.0, 32.0]
@@ -1288,37 +1291,26 @@ def run_staged_minuit_fit(
     def print_stage_summary(stage_name):
         print(f"   -> {stage_name}: chi2 = {m.fval:.1f}, valid = {m.valid}, ncalls = {m.nfcn}")
 
-    # Stage 1A: Pure Undoped (0.0001 ppm) Bare SiPMs ONLY (scale_10 fixed at 1.0)
-    print("\n--- Running Stage 1A: Pure Undoped (0.0001 ppm) Bare SiPMs ---")
+    # Stage 1: Pure Undoped (0.0001 ppm) Bare SiPMs ONLY (scale_10 fixed at 1.0)
+    print("\n--- Running Stage 1: Pure Undoped (0.0001 ppm) Bare SiPMs ---")
     fitter.active_datasets = [k for k in all_keys if k[2] == 'bare' and k[1] == 0.0001]
     release_only(['NTotal', 't_start', 'sigma_smear', 'R_singlet_triplet',
                   'tauquench', 'f_recomb', 'tau_ds', 'scale_20', 'scale_30'])
     m.migrad()
-    print_stage_summary("Stage 1A")
+    print_stage_summary("Stage 1")
 
-    # Stage 1B: Undoped Polycarbonate 30 cm (Pure LAr Visible/NBrS & Recomb Partition)
-    print("\n--- Running Stage 1B: Undoped Polycarbonate 30 cm (Pure LAr Visible/NBrS) ---")
-    fitter.active_datasets = [k for k in all_keys if k[2] == 'poly' and k[1] == 0.0001]
-    release_only(['f_nbrs', 'f_recomb_vuv', 'f_vis_slow'])
-    m.migrad()
-    print_stage_summary("Stage 1B")
+    # There is no polycarbonate channel to isolate the visible/NBrS light, so
+    # f_nbrs, f_recomb_vuv and f_vis_slow stay at their create_minuit() values.
 
-    # Stage 2A: High Doping (5 - 20 ppm) Quartz + Bare FIRST!
-    print("\n--- Running Stage 2A: High Doping (5 - 20 ppm) 175 nm Xe2* Hump (Quartz & Bare) ---")
+    # Stage 2: High Doping (5 - 20 ppm) Quartz + Bare FIRST!
+    print("\n--- Running Stage 2: High Doping (5 - 20 ppm) 175 nm Xe2* Hump (Quartz & Bare) ---")
     fitter.active_datasets = [k for k in all_keys if k[1] >= 5.0 and k[2] in ('quartz', 'bare')]
     release_only(['Dab_e5', 'eff_X', 'tauquenchmix', 'c_geo_bulk'])
     m.migrad()
-    print_stage_summary("Stage 2A")
+    print_stage_summary("Stage 2")
 
-    # Stage 2B: Polycarbonate Across Doped Runs (Locks Excited-Xe NIR & Spatial Boost c_geo_abs)
-    print("\n--- Running Stage 2B: Polycarbonate (0.01 - 20 ppm) Excited-Xe NIR Fit ---")
-    fitter.active_datasets = [k for k in all_keys if k[2] == 'poly' and k[1] >= 0.01]
-    release_only(['f_ir_xe_S', 'f_ir_xe_M', 'c_geo_abs', 'dt_per_10cm'])
-    m.migrad()
-    print_stage_summary("Stage 2B")
-
-    # Stage 3: Low/Intermediate Doping (0.01 - 2.0 ppm) ALL Channels (Bare + Quartz + Poly!)
-    print("\n--- Running Stage 3: Low/Intermediate Doping (0.01 - 2.0 ppm) Bare, Quartz & Poly ---")
+    # Stage 3: Low/Intermediate Doping (0.01 - 2.0 ppm) ALL Channels (Bare + Quartz)
+    print("\n--- Running Stage 3: Low/Intermediate Doping (0.01 - 2.0 ppm) Bare & Quartz ---")
     fitter.active_datasets = [k for k in all_keys if 0.01 <= k[1] <= 2.0]
     release_only(['taumix_S', 'b_rad', 'c_geo_abs', 'f_ir_xe_S', 'dt_per_10cm'])
     m.migrad()
