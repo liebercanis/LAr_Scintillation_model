@@ -35,6 +35,9 @@ from scipy.ndimage import gaussian_filter1d
 from scipy.signal import convolve
 from scipy.stats import norm
 
+# Inputs and outputs live next to this script, whatever folder it is started from
+HERE = os.path.dirname(os.path.abspath(__file__))
+
 # =========================================================
 # 1. Cross-Section Fit & Optical Functions
 # =========================================================
@@ -42,7 +45,7 @@ print("1. Fitting Gaussian cross-section to Neumeier VUV absorption data...")
 c_ref, x_ref = 0.1, 11.6
 
 try:
-    data_rayleigh = np.genfromtxt('Neumeier_Rayleigh.csv', delimiter=',', skip_header=1)
+    data_rayleigh = np.genfromtxt(os.path.join(HERE, 'Neumeier_Rayleigh.csv'), delimiter=',')  # no header line
     wl_rayleigh, t_rayleigh = data_rayleigh[:, 0], data_rayleigh[:, 1]
 except OSError:
     wl_rayleigh = np.linspace(110, 150, 100)
@@ -62,7 +65,7 @@ C_DF = -0.025
 
 for c_val, filename in files.items():
     try:
-        data = np.genfromtxt(filename, delimiter=',', skip_header=1)
+        data = np.genfromtxt(os.path.join(HERE, filename), delimiter=',')  # no header line
     except OSError:
         wl_dummy = np.linspace(120, 132, 100)
         dummy_dip = 0.5 * np.exp(-((wl_dummy - 126.7)**2 / (2 * 1.0**2)))
@@ -83,7 +86,7 @@ def convolved_gaussian_transmission(X, A1, E1, sigma1, A2, E2, sigma2, slit_sigm
     dlam = lam_hr[1] - lam_hr[0]
     E_hr = 1239.84 / lam_hr
     cs_total = (A1 * np.exp(-((E_hr - E1)**2) / (2 * sigma1**2)) +
-                A2 * np.exp(-((E_hr - E2)**2) / (2 * sigma2_cs**2 if 'sigma2_cs' in globals() else 2 * sigma2**2)))
+                A2 * np.exp(-((E_hr - E2)**2) / (2 * sigma2**2)))
     slit_pixels = slit_sigma / dlam
     result = np.zeros_like(lam_data)
     for c_val in np.unique(c_data):
@@ -99,7 +102,8 @@ bounds = ([0.0, 9.60, 0.001, 0.0, 10.00, 0.001, 0.01],
 
 popt, _ = curve_fit(convolved_gaussian_transmission,
                     np.vstack((all_lam, all_c)), np.array(all_trans_norm),
-                    p0=initial_guesses, bounds=bounds)
+                    p0=initial_guesses, bounds=bounds,
+                    x_scale='jac')  # parameters span ~3 decades; unscaled fit does not converge
 A1_cs, E1_cs, sigma1_cs, A2_cs, E2_cs, sigma2_cs, slit_fit = popt
 
 A_E, mu_E, sigma_E = 8132.0, 128.2, 3.006
@@ -394,7 +398,7 @@ def collect_rows_by_ppm(npz):
 def load_npz_waveforms(npz_path, ppmx_list=None):
     npz = np.load(npz_path, allow_pickle=True)
     if ppmx_list is None:
-        ppmx_list = [0.0001, 0.01, 0.03, 0.05, 0.1, 0.3, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 20.0]
+        ppmx_list = [0.0001, 0.01, 0.03, 0.05, 0.1, 0.3, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0]
 
     layer_map = {
         'top':    (10.0, 'bare'),
@@ -887,7 +891,7 @@ def print_derived_columnar_physics(m, optics):
     print("---------------------------------------------------------------------------------")
     c_abs = float(m.values['c_geo_abs'])
     print("  (d, p)-Dependent Spatial Absorption-Reemission Factor G_abs_vuv(d, p):")
-    for p_check in (0.01, 0.1, 0.5, 2.0, 10.0, 20.0):
+    for p_check in (0.01, 0.1, 0.5, 2.0, 10.0, 30.0):
         phi = optics[(30.0, p_check)]['phi_deep']
         g10 = 1.0 + c_abs * phi * 0.42
         g20 = 1.0 + c_abs * phi * 0.85
@@ -900,7 +904,7 @@ def print_derived_columnar_physics(m, optics):
 # =========================================================
 # 6. Plotting Functions (Waveforms, Yields, Photons & PMT)
 # =========================================================
-def plot_fit_results(fitter, init_par_dict, best_par_dict, ppmx_list, out_dir='BTB_fit_plots'):
+def plot_fit_results(fitter, init_par_dict, best_par_dict, ppmx_list, out_dir=os.path.join(HERE, 'BTB_fit_plots')):
     os.makedirs(out_dir, exist_ok=True)
     t = fitter.t_data
     plot_mask = (t >= 1000.0) & (t <= 9000.0)
@@ -996,8 +1000,8 @@ def plot_fit_results(fitter, init_par_dict, best_par_dict, ppmx_list, out_dir='B
 def save_fit_distributions_root(
     fitter,
     best_par_dict,
-    out_dir='BTB_fit_plots',
-    source_npz_path='./georgia/inputData.npz'
+    out_dir=os.path.join(HERE, 'BTB_fit_plots'),
+    source_npz_path=os.path.join(HERE, 'georgia', 'inputData.npz')
 ):
     """
     Write source and fitted waveforms as ROOT histograms, with fit curves as graphs.
@@ -1076,7 +1080,7 @@ def save_fit_distributions_root(
     return root_path
 
 
-def plot_incident_photons_by_band(fitter, best_par_dict, ppmx_list, out_dir='BTB_fit_plots'):
+def plot_incident_photons_by_band(fitter, best_par_dict, ppmx_list, out_dir=os.path.join(HERE, 'BTB_fit_plots')):
     """
     Calculates and plots the integrated number of INCIDENT PHOTONS (no SiPM PDE)
     hitting the bare detectors at 10, 20, and 30 cm for each wavelength band.
@@ -1128,7 +1132,7 @@ def plot_incident_photons_by_band(fitter, best_par_dict, ppmx_list, out_dir='BTB
 
 
 def plot_pmt_32cm_predictions(fitter, best_par_dict, ppmx_list,
-                              pmt_solid_angle_scale=1.0, out_dir='BTB_fit_plots'):
+                              pmt_solid_angle_scale=1.0, out_dir=os.path.join(HERE, 'BTB_fit_plots')):
     """
     Predicts waveforms for the 4-inch Hamamatsu PMT (KA0044) at d = 32 cm.
     Set pmt_solid_angle_scale = Omega_PMT(32cm) / Omega_SiPM_ref to scale
@@ -1181,12 +1185,12 @@ def plot_pmt_32cm_predictions(fitter, best_par_dict, ppmx_list,
     plt.close(fig)
     print(f"  Saved {save_path}")
 
-def plot_nsf_proposal_grid(fitter, best_par_dict, out_dir='BTB_fit_plots'):
+def plot_nsf_proposal_grid(fitter, best_par_dict, out_dir=os.path.join(HERE, 'BTB_fit_plots')):
     """
     Generates a single-page (US Letter portrait) 4-row x 3-column figure for an NSF proposal:
       - Rows (4): Top (10 cm Bare), Middle (20 cm Bare), Bottom (30 cm Bare),
                   and Quartz (10 cm).
-      - Columns (3): Undoped (0.0001 ppm), 1 ppm Xe, and 20 ppm Xe.
+      - Columns (3): Undoped (0.0001 ppm), 1 ppm Xe, and 30 ppm Xe.
     """
     os.makedirs(out_dir, exist_ok=True)
     t = fitter.t_data
@@ -1202,7 +1206,7 @@ def plot_nsf_proposal_grid(fitter, best_par_dict, out_dir='BTB_fit_plots'):
     col_configs = [
         (0.0001, 'Undoped (Pure LAr)'),
         (1.0,    '1 ppm Xe'),
-        (20.0,   '20 ppm Xe'),
+        (30.0,   '30 ppm Xe'),
     ]
 
     fig, axes = plt.subplots(
@@ -1285,11 +1289,11 @@ def plot_nsf_proposal_grid(fitter, best_par_dict, out_dir='BTB_fit_plots'):
 # 7. Run the 4-Stage Hierarchical Fit & Save Outputs
 # =========================================================
 def run_staged_minuit_fit(
-    npz_path='./georgia/inputData.npz',
-    out_dir='BTB_fit_plots'
+    npz_path=os.path.join(HERE, 'georgia', 'inputData.npz'),
+    out_dir=os.path.join(HERE, 'BTB_fit_plots')
 ):
     distances = [10.0, 20.0, 30.0, 32.0]
-    ppmx_list = [0.0001, 0.01, 0.03, 0.05, 0.1, 0.3, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 20.0]
+    ppmx_list = [0.0001, 0.01, 0.03, 0.05, 0.1, 0.3, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0]
 
     print("2. Precomputing 5-band optical tables & (d, p) spatial re-emission integrals...")
     optics = precompute_optics(distances, ppmx_list)
@@ -1319,8 +1323,8 @@ def run_staged_minuit_fit(
     # There is no polycarbonate channel to isolate the visible/NBrS light, so
     # f_nbrs, f_recomb_vuv and f_vis_slow stay at their create_minuit() values.
 
-    # Stage 2: High Doping (5 - 20 ppm) Quartz + Bare FIRST!
-    print("\n--- Running Stage 2: High Doping (5 - 20 ppm) 175 nm Xe2* Hump (Quartz & Bare) ---")
+    # Stage 2: High Doping (5 - 30 ppm) Quartz + Bare FIRST!
+    print("\n--- Running Stage 2: High Doping (5 - 30 ppm) 175 nm Xe2* Hump (Quartz & Bare) ---")
     fitter.active_datasets = [k for k in all_keys if k[1] >= 5.0 and k[2] in ('quartz', 'bare')]
     release_only(['Dab_e5', 'eff_X', 'tauquenchmix', 'c_geo_bulk'])
     m.migrad()
