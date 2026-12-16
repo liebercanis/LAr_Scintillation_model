@@ -999,7 +999,14 @@ def save_fit_distributions_root(
     out_dir='BTB_fit_plots',
     source_npz_path='./georgia/inputData.npz'
 ):
-    """Write source and fitted waveforms as ROOT histograms, with fit curves as graphs."""
+    """
+    Write source and fitted waveforms as ROOT histograms, with fit curves as graphs.
+
+    For each fitted waveform, 'light_vs_digi' holds the best-fit light (PDEs / bin)
+    versus digitizer time, with one bin per digitizer sample (7500 samples of 2 ns).
+    That is the total; 'light_vs_digi_<band>' holds the part from each wavelength
+    band (128nm, 149nm, 175nm, vis_280_780nm, nir_780_900nm), and the bands sum to it.
+    """
     import uproot
 
     os.makedirs(out_dir, exist_ok=True)
@@ -1012,6 +1019,8 @@ def save_fit_distributions_root(
         time_edges[1:-1] = 0.5 * (time_centers[:-1] + time_centers[1:])
         time_edges[0] = time_centers[0] - 0.5 * (time_centers[1] - time_centers[0])
         time_edges[-1] = time_centers[-1] + 0.5 * (time_centers[-1] - time_centers[-2])
+
+        digi_edges = np.arange(len(time_centers) + 1, dtype=float)
 
         for distance, ppm, detector in sorted(fitter.data):
             key = (distance, ppm, detector)
@@ -1041,6 +1050,14 @@ def save_fit_distributions_root(
                 xAxisLabel='Time (ns)',
                 yAxisLabel='PDEs / bin'
             )
+            root_file[f'{object_path}/light_vs_digi'] = (fit_values, digi_edges)
+
+            band_waveforms = fitter.simulate_band_waveforms(
+                distance, float(ppm), detector, best_par_dict, apply_qe=True
+            )
+            for band, band_values in band_waveforms.items():
+                if band != 'total':  # already written as 'light_vs_digi'
+                    root_file[f'{object_path}/light_vs_digi_{band}'] = (band_values, digi_edges)
 
         with np.load(source_npz_path, allow_pickle=True) as source_npz:
             source_edges = np.asarray(source_npz['bin_edges'], dtype=float)
