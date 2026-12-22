@@ -410,7 +410,7 @@ def load_npz_waveforms(npz_path, ppmx_list=None):
     data_waveforms = {}
     noise_floors = {}
 
-    # collect.npz layout: 'dirs' holds names such as 'ppm_1E-04', and each
+    # collect.npz layout: 'dirs' holds names such as 'ppm_0p0001', and each
     # channel is a (n_dirs, n_bins) array with one row per directory.
     # levelCurve4 (PMT) and levelCurve5 are not used in the fit.
     channel_map = {
@@ -1069,6 +1069,11 @@ def save_fit_distributions_root(
                 name: source_npz[name] for name in source_npz.files
                 if name.startswith(('layer_', 'levelCurve')) and not name.endswith('_err')
             }
+            # layer_trig (trigger SiPMs 9, 10, 11; levelCurve0) is not fitted but
+            # is saved with the other source curves
+            if 'layer_trig' not in channels:
+                print(f"  WARNING: no layer_trig in {source_npz_path}; "
+                      "rerun collectHistograms.C to make a collect.npz that has it")
             for ppm, row in collect_rows_by_ppm(source_npz).items():
                 ppm_tag = f"ppm_{ppm}".replace('.', 'p')
                 for name, curves in channels.items():
@@ -1310,7 +1315,45 @@ def run_staged_minuit_fit(
             m.fixed[p] = (p not in free_params)
 
     def print_stage_summary(stage_name):
-        print(f"   -> {stage_name}: chi2 = {m.fval:.1f}, valid = {m.valid}, ncalls = {m.nfcn}")
+        fmin = m.fmin
+        free = [p for p in fitter.PARAM_NAMES if not m.fixed[p]]
+        # nominal ndof: masked samples per active dataset (+2 constraints each) minus free params;
+        # the chi2 is weighted in log space, so chi2/ndof is a rough guide only
+        npts = 0
+        for key in fitter.active_datasets:
+            mask = fitter.fit_mask_poly if key[2] == 'poly' else fitter.fit_mask_vuv
+            npts += int(np.count_nonzero(mask)) + 2
+        ndof = max(npts - len(free), 1)
+
+        print(f"\n   ========== {stage_name} FIT STATUS ==========")
+        print(f"   datasets = {len(fitter.active_datasets)}, free params = {len(free)}, "
+              f"points = {npts}, ndof ~ {ndof}")
+        print(f"   chi2 = {fmin.fval:.2f}   chi2/ndof ~ {fmin.fval / ndof:.3f}   "
+              f"EDM = {fmin.edm:.3g} (goal {fmin.edm_goal:.3g})   ncalls = {fmin.nfcn}")
+        flags = [
+            ("valid minimum", fmin.is_valid),
+            ("valid parameters", fmin.has_valid_parameters),
+            ("accurate covariance", fmin.has_accurate_covar),
+            ("pos-def covariance", fmin.has_posdef_covar),
+            ("covariance forced pos-def", fmin.has_made_posdef_covar),
+            ("HESSE failed", fmin.hesse_failed),
+            ("above EDM goal", fmin.is_above_max_edm),
+            ("call limit reached", fmin.has_reached_call_limit),
+            ("parameters at limit", fmin.has_parameters_at_limit),
+        ]
+        for name, val in flags:
+            print(f"     {name:<28s}: {val}")
+        print("   free parameters:")
+        for p in free:
+            lo, hi = m.limits[p]
+            note = ""
+            if np.isfinite(lo) and np.isfinite(hi) and hi > lo and (
+                    abs(m.values[p] - lo) < 1e-3 * (hi - lo) or abs(hi - m.values[p]) < 1e-3 * (hi - lo)):
+                note = "  <-- [AT BOUND]"
+            print(f"     {p:<20s} = {m.values[p]:12.5g} +/- {m.errors[p]:10.3g}{note}")
+        if not fmin.is_valid:
+            print(f"   WARNING: {stage_name} did not converge to a valid minimum")
+        print("   " + "=" * (len(stage_name) + 32))
 
     # Stage 1: Pure Undoped (0.0001 ppm) Bare SiPMs ONLY (scale_10 fixed at 1.0)
     print("\n--- Running Stage 1: Pure Undoped (0.0001 ppm) Bare SiPMs ---")
