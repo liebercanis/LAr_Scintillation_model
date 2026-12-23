@@ -385,13 +385,26 @@ DIR_PPM_CORRECTIONS = {
 
 
 def collect_rows_by_ppm(npz):
-    """Map concentration (ppm) to its row in the collect.npz arrays."""
+    """Map concentration (ppm) to its curve dict in collect.npz.
+
+    collect.npz (bacon2Data compiled/collectToNpz.py) holds, for each
+    concentration, npz['<ppm>'] = dict of curves keyed 'bin_centers' (2 ns
+    samples), 'trig', 'top', 'middle', 'bottom', 'levelCurve4', ...,
+    npz['<ppm>_err'] = dict of bin errors and npz['<ppm>_dir'] = its
+    directory name in collect.root, where <ppm> is str(float(ppm)).
+    """
+    if 'dirs' in npz.files:
+        raise ValueError("collect.npz is in the old column layout; "
+                         "rerun compiled/collectToNpz.py to rewrite it")
     rows = {}
-    for row, (name, ppm) in enumerate(zip(npz['dirs'], npz['ppm'])):
-        ppm = DIR_PPM_CORRECTIONS.get(str(name), float(ppm))
+    for key in npz.files:
+        if '_' in key:  # '<ppm>_err', '<ppm>_title', '<ppm>_dir'
+            continue
+        name = str(npz[key + '_dir']) if key + '_dir' in npz.files else key
+        ppm = DIR_PPM_CORRECTIONS.get(name, float(key))
         if ppm in rows:
             raise ValueError(f"Directory '{name}' duplicates concentration {ppm:g} ppm")
-        rows[ppm] = row
+        rows[ppm] = npz[key].item()
     return rows
 
 
@@ -410,27 +423,26 @@ def load_npz_waveforms(npz_path, ppmx_list=None):
     data_waveforms = {}
     noise_floors = {}
 
-    # collect.npz layout: 'dirs' holds names such as 'ppm_0p0001', and each
-    # channel is a (n_dirs, n_bins) array with one row per directory.
-    # levelCurve4 (PMT) and levelCurve5 are not used in the fit.
+    # collect.npz layout: one dict of curves per concentration (see
+    # collect_rows_by_ppm). levelCurve4 (PMT) and levelCurve5 are not used in the fit.
     channel_map = {
-        'top':    'layer_top',
-        'middle': 'layer_middle',
-        'bottom': 'layer_bottom',
+        'top':    'top',
+        'middle': 'middle',
+        'bottom': 'bottom',
         '8':      'levelCurve6',  # quartz
     }
     row_by_ppm = collect_rows_by_ppm(npz)
 
-    t_data = np.asarray(npz['bin_centers'], dtype=float)  # already in ns
+    first = next(iter(row_by_ppm.values()))
+    t_data = 2.0 * np.asarray(first['bin_centers'], dtype=float)  # 2 ns samples -> ns
     late_mask = t_data >= 8500.0
-    channels = {layer: npz[name] for layer, name in channel_map.items()}
 
     for p in ppmx_list:
-        row = row_by_ppm.get(float(p))
-        if row is None:
+        curves = row_by_ppm.get(float(p))
+        if curves is None:
             print(f"  WARNING: no directory for {p:g} ppm in {npz_path}; skipping")
             continue
-        rd = {layer: curves[row] for layer, curves in channels.items()}
+        rd = {layer: curves[name] for layer, name in channel_map.items() if name in curves}
         for layer, (d, ftype) in layer_map.items():
             if layer in rd:
                 y = np.asarray(rd[layer], dtype=float)
@@ -1064,21 +1076,27 @@ def save_fit_distributions_root(
                     root_file[f'{object_path}/light_vs_digi_{band}'] = (band_values, digi_edges)
 
         with np.load(source_npz_path, allow_pickle=True) as source_npz:
-            source_edges = np.asarray(source_npz['bin_edges'], dtype=float)
-            channels = {
-                name: source_npz[name] for name in source_npz.files
-                if name.startswith(('layer_', 'levelCurve')) and not name.endswith('_err')
-            }
-            # layer_trig (trigger SiPMs 9, 10, 11; levelCurve0) is not fitted but
-            # is saved with the other source curves
-            if 'layer_trig' not in channels:
-                print(f"  WARNING: no layer_trig in {source_npz_path}; "
-                      "rerun collectHistograms.C to make a collect.npz that has it")
-            for ppm, row in collect_rows_by_ppm(source_npz).items():
+            for ppm, curves in collect_rows_by_ppm(source_npz).items():
+                # bin_centers are 2 ns samples; edges in ns, as the fitted curves
+                c = 2.0 * np.asarray(curves['bin_centers'], dtype=float)
+                source_edges = np.concatenate((
+                    [c[0] - 0.5 * (c[1] - c[0])],
+                    0.5 * (c[:-1] + c[1:]),
+                    [c[-1] + 0.5 * (c[-1] - c[-2])]
+                ))
+                # trig (trigger SiPMs 9, 10, 11; levelCurve0) is not fitted but
+                # is saved with the other source curves
+                if 'trig' not in curves:
+                    print(f"  WARNING: no trig curve for {ppm:g} ppm in {source_npz_path}; "
+                          "rerun collectHistograms.C to make a collect.npz that has it")
                 ppm_tag = f"ppm_{ppm}".replace('.', 'p')
-                for name, curves in channels.items():
-                    root_file[f'source_waveforms/{ppm_tag}/{name}'] = (
-                        np.asarray(curves[row], dtype=float), source_edges
+                for name, values in curves.items():
+                    if name == 'bin_centers':
+                        continue
+                    # keep the old histogram names: layer_top, ..., levelCurve4
+                    hname = name if name.startswith('levelCurve') else 'layer_' + name
+                    root_file[f'source_waveforms/{ppm_tag}/{hname}'] = (
+                        np.asarray(values, dtype=float), source_edges
                     )
 
     print(f"  Saved {root_path}")
